@@ -1,5 +1,5 @@
-# mm_fltools.py - FL Tools 0.1.0: FOR A TEST SERVER ONLY - test helpers in the chat: a commander's supply crate,
-# the respawn time, a vehicle of the map in front of you, a move to a flag.
+# mm_fltools.py - FL Tools 0.1.1: FOR A TEST SERVER ONLY - test helpers in the chat: a commander's supply crate,
+# the respawn time, a vehicle of the map in front of you, a move to a flag, everybody brought to you.
 # A Multiplay ModManager module (ModManager 1.0 or later, Python 2.3 of BF2 1.5). Standalone (not on mm_flbus).
 # It never asks the game for all vehicles (getObjectsOfType of PlayerControlObject) nor for the objects of a vehicle
 # template: that broke mm_noarmor_v2 (baseshield 2.0.14).
@@ -22,6 +22,14 @@
 #   !tp <flag>         you go to that flag (up 60 m, across, down - walls do not stop the move): gas, hotel, square,
 #                      suburb, train, gatehouse, cement factory, warehouse, factory (on Karkand); the full name
 #                      works too ('gas station', 'train accident'); capitals and spaces do not matter
+#   !bring             everybody alive (bots and people, both sides) to you: soldiers in a rank in front of you
+#                      (BRING_AHEAD 4 m, BRING_GAP 1.5 m apart, BRING_ROW in a rank, more ranks behind it), facing
+#                      you, by the move over the roofs; a vehicle is moved with its crew into a rank of its own
+#                      farther out (VEH_BRING_AHEAD 14 m, 9 m apart), facing you; somebody on a fixed gun (TOW, MG,
+#                      artillery) stays where he is
+#   !bring bots | people | team | enemy     only the bots / the people / your side / the other side
+#   !bring <nick>      one player: the first letters of his nick (at least 3, capitals do not matter; a clan tag
+#                      before the nick may be left out). Several match - the chat lists them.
 #   !tools             this list
 #
 # How (what earlier tests proved):
@@ -46,9 +54,12 @@
 #   Note: mm_baseheal with TEST_COMMANDS 1 has a '!tp <point>' of its own (us, usout, mec ...): both answer then.
 #
 # History
+# 0.1.1 (2026-12-14) '!bring' (Sagara 18:42 / 19:10: who by a word after the command, vehicles with their crew, a
+#                    rank in front of you, a player by the first 3-4 letters of his nick, any case). '!tp': the target
+#                    is 1 m over the pole's foot (a soldier's position is ~1 m over his feet).
 # 0.1.0 (2026-12-14) first version.
 
-__version__ = 0.10
+__version__ = 0.11
 
 __required_modules__ = {
 	'modmanager': 1.0
@@ -63,13 +74,13 @@ __supported_games__ = {
 	'bfp4f': False
 }
 
-__description__ = 'FL Tools v0.1.0 (ModManager module, test servers only)'
+__description__ = 'FL Tools v0.1.1 (ModManager module, test servers only)'
 
 import bf2
 import host
 import sys
 
-VERSION = '0.1.0'
+VERSION = '0.1.1'
 
 # ------------------------------------------------------------------ settings
 ADMINS = '*'              # names that may use the commands, comma-separated; '*' - anybody; '' - nobody
@@ -99,7 +110,20 @@ FLAG_ALIASES = 'gas=gasstation,train=trainaccident,cement=cementfactory'
 FLAG_NAMES = 'gasstation=Gas Station,trainaccident=Train Accident,cementfactory=Cement Factory'
 CP_TYPE = 'dice.hfe.world.ObjectTemplate.ControlPoint'
 TP_OFFSET = 1.5           # m from the flag pole, on your side of it
-TP_UP = 0.3               # m over the pole's foot
+SOLDIER_UP = 1.0          # m: a soldier's position is this much over his feet
+TP_UP = 0.3               # m more over a place a soldier is moved to
+BRING_AHEAD = 4.0         # m: the first rank in front of you
+BRING_GAP = 1.5           # m between two soldiers in a rank
+BRING_ROW = 16            # soldiers in a rank
+BRING_ROW_GAP = 1.5       # m between two ranks
+VEH_BRING_AHEAD = 14.0    # m: the vehicles' rank
+VEH_BRING_GAP = 9.0       # m between two vehicles
+VEH_BRING_ROW = 6         # vehicles in a rank
+VEH_BRING_ROW_GAP = 10.0  # m between two vehicle ranks
+VEH_BRING_UP = 1.5        # m over your feet: the vehicle drops onto the ground
+FIXED_GUNS = 'ats_,bipod,art_,ars_,igla,stinger,_aa'   # a vehicle whose name has one of these is a fixed gun: left
+NICK_MIN = 3              # letters of a nick at least
+BRING_EVERY = 3.0         # s between two '!bring' of one player
 SKY = 60.0                # m: a move goes up this much over the higher place, across, then down
 MOVE_STEP = 0.1           # s between the steps of a move
 DIRECT_NEAR = 3.0         # m: nearer than this (and within 1 m of height) - one straight step
@@ -326,6 +350,25 @@ def soldier_of(p):
     except:
         return None
 
+def is_bot(p):
+    try:
+        return p.isAIPlayer()
+    except:
+        return 0
+
+def top_of(o):
+    k = 0
+    while o is not None and k < 10:
+        try:
+            par = o.getParent()
+        except:
+            par = None
+        if par is None:
+            return o
+        o = par
+        k = k + 1
+    return o
+
 def team_of(p):
     try:
         t = int(p.getTeam())
@@ -351,7 +394,7 @@ def ps(p):
     n = name_of(p)
     st = S['ps'].get(n)
     if st is None:
-        st = {'sup': -100.0, 'veh': -100.0, 'moves': 0}
+        st = {'sup': -100.0, 'veh': -100.0, 'bring': -100.0, 'moves': 0}
         S['ps'][n] = st
     return st
 
@@ -740,10 +783,10 @@ def cmd_tp(p, arg):
     if d > 0.01:
         x = cq[0] + (me[0] - cq[0]) / d * float(TP_OFFSET)
         z = cq[2] + (me[2] - cq[2]) / d * float(TP_OFFSET)
-    go_to(p, (x, cq[1], z, yaw), label)
+    go_to(p, (x, cq[1] + float(SOLDIER_UP), z, yaw), label)
     tell(p, 'to %s (%.0f m)' % (label, d))
 
-def go_to(p, pt, label=''):
+def go_to(p, pt, label='', quiet=0):
     # as jumptest / fldm: straight up SKY m over the higher of the two places, across, down - MOVE_STEP s apart
     s = soldier_of(p)
     if s is None:
@@ -768,7 +811,8 @@ def go_to(p, pt, label=''):
         else:
             later(k * float(MOVE_STEP), move_step, (p, xyz, yaw, n, k == len(steps) - 1))
         k = k + 1
-    later((len(steps) - 1) * float(MOVE_STEP) + float(ARRIVE_CHECK), arrive_check, (p, target, yaw, n, label, 0))
+    later((len(steps) - 1) * float(MOVE_STEP) + float(ARRIVE_CHECK), arrive_check, (p, target, yaw, n, label, 0,
+          quiet))
     return 1
 
 def move_step(data):
@@ -792,7 +836,7 @@ def move_step(data):
             pass
 
 def arrive_check(data):
-    p, target, yaw, n, label, tries = data
+    p, target, yaw, n, label, tries, quiet = data
     st = ps(p)
     if st.get('moves') != n or not alive(p):
         return
@@ -807,15 +851,201 @@ def arrive_check(data):
         tries + 1))
     if tries == 0:
         move_step((p, target, yaw, n, 1))
-        later(float(ARRIVE_CHECK), arrive_check, (p, target, yaw, n, label, 1))
-    else:
+        later(float(ARRIVE_CHECK), arrive_check, (p, target, yaw, n, label, 1, quiet))
+    elif not quiet:
         tell(p, 'could not get to %s (stopped %.0f m away)' % (label, d))
+
+# ------------------------------------------------------------------ !bring
+BRING_WORDS = ('', 'all', 'bots', 'people', 'team', 'enemy')
+
+def nick_of(name):
+    # the nick without a clan tag before it ('=FL= Sagara' -> 'Sagara')
+    w = words(name, ' ')
+    if not w:
+        return name
+    return w[-1]
+
+def is_fixed_gun(t):
+    low = t.lower()
+    for k in words(FIXED_GUNS, ','):
+        if low.find(k.lower()) >= 0:
+            return 1
+    return 0
+
+def rank_spot(me, yaw, i, n, ahead, gap, per_row, row_gap):
+    # the i-th of n places in ranks in front of me: (x, z); ranks of per_row, centred on my line of sight
+    row = i // per_row
+    col = i % per_row
+    in_row = min(per_row, n - row * per_row)
+    side = (col - (in_row - 1) / 2.0) * gap
+    dist = ahead + row * row_gap
+    a = float(yaw) * PI / 180.0
+    fx = sin_(a)
+    fz = cos_(a)
+    rx = cos_(a)
+    rz = -sin_(a)
+    return (me[0] + fx * dist + rx * side, me[2] + fz * dist + rz * side)
+
+def pick_players(p, arg):
+    # (players, what) for '!bring <arg>'; None after telling him why not
+    a = str(arg).strip().lower()
+    try:
+        L = bf2.playerManager.getPlayers()
+    except:
+        L = []
+    mine = team_of(p)
+    me = name_of(p)
+    if a in BRING_WORDS:
+        out = []
+        for q in L:
+            if name_of(q) == me:
+                continue
+            bot = is_bot(q)
+            if a == 'bots' and not bot:
+                continue
+            if a == 'people' and bot:
+                continue
+            if a == 'team' and team_of(q) != mine:
+                continue
+            if a == 'enemy' and team_of(q) == mine:
+                continue
+            out.append(q)
+        what = {'': 'everybody', 'all': 'everybody', 'bots': 'the bots', 'people': 'the people',
+                'team': 'his side', 'enemy': 'the other side'}[a]
+        return out, what
+    key = a.replace(' ', '')
+    if len(key) < int(NICK_MIN):
+        tell(p, "'!bring <first %d+ letters of a nick>' or '!bring [bots|people|team|enemy]'" % int(NICK_MIN))
+        return None, None
+    found = []
+    for q in L:
+        n = name_of(q)
+        if n == me:
+            continue
+        if nick_of(n).lower().startswith(key) or n.lower().replace(' ', '').startswith(key):
+            found.append(q)
+    if not found:
+        tell(p, "no player whose nick starts with '%s'" % arg)
+        return None, None
+    if len(found) > 1:
+        names = []
+        for q in found:
+            names.append(name_of(q))
+        tell(p, "several: %s - type more letters" % ', '.join(names))
+        return None, None
+    q = found[0]
+    if not alive(q):
+        tell(p, '%s is dead' % name_of(q))
+        return None, None
+    return found, name_of(q)
+
+def cmd_bring(p, arg):
+    st = ps(p)
+    t = now()
+    if t - st['bring'] < float(BRING_EVERY):
+        tell(p, "one '!bring' every %.0f s" % float(BRING_EVERY))
+        return
+    L, what = pick_players(p, arg)
+    if L is None:
+        return
+    me, yaw = feet_and_facing(p)
+    if me is None:
+        return
+    st['bring'] = t
+    soldiers = []
+    vehicles = []          # [top, [players]]
+    guns = []
+    dead = 0
+    for q in L:
+        if not alive(q):
+            dead = dead + 1
+            continue
+        inv, v = in_vehicle(q)
+        if not inv:
+            soldiers.append(q)
+            continue
+        top = top_of(v)
+        if is_fixed_gun(tpl(top)):
+            guns.append(q)
+            continue
+        hit = None
+        for row in vehicles:
+            if row[0] is top:
+                hit = row
+        if hit is None:
+            vehicles.append([top, [q]])
+        else:
+            hit[1].append(q)
+    back = yaw + 180.0
+    if back >= 360.0:
+        back = back - 360.0
+    k = 0
+    bots = 0
+    for q in soldiers:
+        x, z = rank_spot(me, yaw, k, len(soldiers), float(BRING_AHEAD), float(BRING_GAP), int(BRING_ROW),
+                         float(BRING_ROW_GAP))
+        go_to(q, (x, me[1], z, back), name_of(p), 1)
+        if is_bot(q):
+            bots = bots + 1
+        k = k + 1
+    k = 0
+    moved_v = 0
+    for top, crew in vehicles:
+        x, z = rank_spot(me, yaw, k, len(vehicles), float(VEH_BRING_AHEAD), float(VEH_BRING_GAP),
+                         int(VEH_BRING_ROW), float(VEH_BRING_ROW_GAP))
+        k = k + 1
+        y = me[1] - float(SOLDIER_UP) + float(VEH_BRING_UP)
+        names = []
+        for q in crew:
+            names.append(name_of(q))
+            if is_bot(q):
+                bots = bots + 1
+        try:
+            top.setPosition((x, y, z))
+            try:
+                top.setRotation((back, 0.0, 0.0))
+            except:
+                pass
+            moved_v = moved_v + 1
+            log('bring: %s with %s moved to %s' % (tpl(top), ', '.join(names), pos_text((x, y, z))))
+        except:
+            log('bring: %s with %s could not be moved: %s' % (tpl(top), ', '.join(names), err_text()))
+    crew_n = 0
+    for top, crew in vehicles:
+        crew_n = crew_n + len(crew)
+    total = len(soldiers) + crew_n
+    gun_names = []
+    for q in guns:
+        gun_names.append(name_of(q))
+    log('%s: bring %s ("%s"): %d soldiers, %d vehicles with %d in them, left on guns: %s, dead: %d' % (name_of(p),
+        what, arg, len(soldiers), len(vehicles), crew_n, ', '.join(gun_names) or '-', dead))
+    if total == 0:
+        if guns:
+            tell(p, 'nobody to bring: %s on a fixed gun' % ', '.join(gun_names))
+        elif dead:
+            tell(p, 'nobody to bring: dead')
+        else:
+            tell(p, 'nobody to bring')
+        return
+    if len(L) == 1 and total == 1:
+        line = '%s brought %s in front of him' % (name_of(p), what)
+        if vehicles:
+            line = line + ' (with his %s)' % tpl(vehicles[0][0])
+        say_all(line)
+        return
+    extra = ''
+    if vehicles:
+        extra = '; %d vehicle(s) with their crew' % moved_v
+    if guns:
+        extra = extra + '; left on fixed guns: %d' % len(guns)
+    say_all('%s brought %s: %d (%d bots, %d people)%s' % (name_of(p), what, total, bots, total - bots, extra))
 
 # ------------------------------------------------------------------ chat
 HELP = ("'!sup' - a supply crate in front of you; '!respawn [s|default]' - the respawn time; '!veh [name]' - a "
-        "vehicle of this map in front of you; '!tp [flag]' - to a flag (gas, train, hotel ...)")
+        "vehicle of this map in front of you; '!tp [flag]' - to a flag (gas, train, hotel ...); '!bring [bots|"
+        "people|team|enemy|<nick>]' - everybody (or them) to you")
 
-COMMANDS = ('!sup', '!respawn', '!veh', '!tp', '!tools')
+COMMANDS = ('!sup', '!respawn', '!veh', '!tp', '!bring', '!tools')
 
 def on_chat(playerId, text, channel=None, flags=None):
     if not S['on']:
@@ -851,6 +1081,8 @@ def on_chat(playerId, text, channel=None, flags=None):
             cmd_veh(p, arg)
         elif cmd == '!tp':
             cmd_tp(p, arg)
+        elif cmd == '!bring':
+            cmd_bring(p, arg)
         else:
             tell(p, HELP)
     except:
@@ -887,7 +1119,9 @@ def fltools_init():
 configDefaults = {}
 for _k in ['ADMINS', 'CRATE', 'SUP_AHEAD', 'SUP_UP', 'SUP_SINK_AFTER', 'SUP_EVERY', 'RESPAWN_MAX', 'VEH_UP',
            'VEH_EVERY', 'VEH_TYPE', 'VEHICLES', 'KNOWN_MAPS', 'AHEAD', 'AHEAD_DEFAULT', 'SPAWNER_LOCK', 'LOCK_AFTER',
-           'CHECK_AFTER', 'FLAG_ALIASES', 'FLAG_NAMES', 'CP_TYPE', 'TP_OFFSET', 'TP_UP', 'SKY', 'MOVE_STEP',
+           'CHECK_AFTER', 'FLAG_ALIASES', 'FLAG_NAMES', 'CP_TYPE', 'TP_OFFSET', 'SOLDIER_UP', 'TP_UP', 'BRING_AHEAD',
+           'BRING_GAP', 'BRING_ROW', 'BRING_ROW_GAP', 'VEH_BRING_AHEAD', 'VEH_BRING_GAP', 'VEH_BRING_ROW',
+           'VEH_BRING_ROW_GAP', 'VEH_BRING_UP', 'FIXED_GUNS', 'NICK_MIN', 'BRING_EVERY', 'SKY', 'MOVE_STEP',
            'DIRECT_NEAR', 'ARRIVE_CHECK', 'TP_OK', 'TAG', 'CHAT_MAX', 'LOG_FILE']:
     configDefaults[_k] = globals()[_k]
 
@@ -908,13 +1142,14 @@ class FLTools( object ):
             except:
                 pass
         for k in ('SUP_AHEAD', 'SUP_UP', 'SUP_SINK_AFTER', 'SUP_EVERY', 'VEH_UP', 'VEH_EVERY', 'AHEAD_DEFAULT',
-                  'LOCK_AFTER', 'CHECK_AFTER', 'TP_OFFSET', 'TP_UP', 'SKY', 'MOVE_STEP', 'DIRECT_NEAR', 'ARRIVE_CHECK',
-                  'TP_OK'):
+                  'LOCK_AFTER', 'CHECK_AFTER', 'TP_OFFSET', 'SOLDIER_UP', 'TP_UP', 'BRING_AHEAD', 'BRING_GAP',
+                  'BRING_ROW_GAP', 'VEH_BRING_AHEAD', 'VEH_BRING_GAP', 'VEH_BRING_ROW_GAP', 'VEH_BRING_UP', 'BRING_EVERY',
+                  'SKY', 'MOVE_STEP', 'DIRECT_NEAR', 'ARRIVE_CHECK', 'TP_OK'):
             try:
                 g[k] = float(g[k])
             except:
                 g[k] = configDefaults[k]
-        for k in ('RESPAWN_MAX', 'SPAWNER_LOCK', 'CHAT_MAX'):
+        for k in ('RESPAWN_MAX', 'SPAWNER_LOCK', 'CHAT_MAX', 'BRING_ROW', 'VEH_BRING_ROW', 'NICK_MIN'):
             try:
                 g[k] = int(g[k])
             except:
