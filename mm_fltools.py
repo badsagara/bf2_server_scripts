@@ -1,5 +1,6 @@
-# mm_fltools.py - FL Tools 0.1.1: FOR A TEST SERVER ONLY - test helpers in the chat: a commander's supply crate,
-# the respawn time, a vehicle of the map in front of you, a move to a flag, everybody brought to you.
+# mm_fltools.py - FL Tools 0.1.2: FOR A TEST SERVER ONLY - test helpers in the chat: a commander's supply crate,
+# the respawn time, a vehicle of the map in front of you, a move to a flag, everybody brought to you, immortal
+# players, flags nobody can take.
 # A Multiplay ModManager module (ModManager 1.0 or later, Python 2.3 of BF2 1.5). Standalone (not on mm_flbus).
 # It never asks the game for all vehicles (getObjectsOfType of PlayerControlObject) nor for the objects of a vehicle
 # template: that broke mm_noarmor_v2 (baseshield 2.0.14).
@@ -30,6 +31,19 @@
 #   !bring bots | people | team | enemy     only the bots / the people / your side / the other side
 #   !bring <nick>      one player: the first letters of his nick (at least 3, capitals do not matter; a clan tag
 #                      before the nick may be left out). Several match - the chat lists them.
+#   !god               you are immortal (GOD_HP health, put back every GOD_EVERY s and right after a spawn)
+#   !god <nick>        that player is immortal (a nick as for '!bring'; bots too)
+#   !god off [<nick>|all]   mortal again (no word: yourself)
+#   !god list          who is immortal
+#                      Immortal until '!god off' or a server restart: through deaths, round ends and reconnects (by
+#                      name). In a vehicle his health is not touched (setting a seated soldier froze him - baseshield
+#                      04.11): what he had when he got in stays with him; if the vehicle is destroyed he may die.
+#   !flags             the flags: side, locked or not
+#   !flags lock [<flag>|all]     nobody can take or neutralise the flag(s) (no word: all) - until '!flags unlock'
+#                      or a server restart, also in the next rounds
+#   !flags unlock [<flag>|all]   they can be taken again
+#   !flags us|mec|neutral <flag>|all   the flag(s) to that side now (this round; the next round starts as the map
+#                      says). 'all' leaves the main bases alone (a main base can be named).
 #   !tools             this list
 #
 # How (what earlier tests proved):
@@ -45,6 +59,23 @@
 #   - sv.spawnTime: fldm set it while deathmatch was on, and it worked.
 #   - A soldier's setPosition is a swept move: the game stops him at the first wall - hence the move over the roofs
 #     (fldm, jumptest).
+#   - Health over the maximum (immortality): jumptest 0.1.0 (15.11) raised the soldiers' maximum (armor.maxHitPoints
+#     10000) and kept 10000 - it worked (a 4.7 m fall took 26 of 10000), but the template is everybody's. Whether the
+#     game keeps 10000 for ONE soldier with the maximum left at 100 is NOT KNOWN - so the first time an immortal
+#     player is on foot the module tries it (set 10000, read back):
+#       way A - kept: only the immortal players get it; nobody else is touched;
+#       way B - not kept: the maximum of the immortal players' soldier templates is raised to GOD_HP; every other
+#               soldier of those templates is cut back to his own maximum (CLAMP, read from the template: 100) every
+#               GOD_EVERY s, as medics and crates would heal him up to 10000. A soldier already alive may keep the old
+#               maximum - then it works from the immortal player's next spawn ("B, waiting for a spawn");
+#       way C - neither: immortal players are only healed to full every GOD_EVERY s (one big hit still kills).
+#     Way A that turns out not to hold (his health found cut to 100 after a set) goes on to B, B to C. The chat and
+#     the log say which way it took. No immortal player left: the templates get their maximum back.
+#   - Flags nobody can take: fldm 1.2.1 (15.11) - ObjectTemplate.unableToChangeTeam 1 on a flag's template, the flag
+#     then reads 1 (cp_setParam alone read 0) and the game mode leaves it alone: 0 flags turned in that round. The
+#     module also looks at the locked flags every FLAG_WATCH s: side back if it changed, a flag being lowered when it
+#     was locked raised again (FLAG_RAISE), a neutral one stopped - every GOD_EVERY s if the flag did not read 1.
+#     Owners: cp_setParam team / flag, as fldm (Hotel US, Square MEC on Karkand 16 - seen in the game).
 #
 # INSTALL (test server only)
 #   1. Copy this file to <server folder>/admin/modules/mm_fltools.py
@@ -54,12 +85,16 @@
 #   Note: mm_baseheal with TEST_COMMANDS 1 has a '!tp <point>' of its own (us, usout, mec ...): both answer then.
 #
 # History
+# 0.1.2 (2026-12-15) '!god' (Sagara 14:13: anybody may; if the game cuts 10000 to 100 - the maximum raised for the
+#                    templates and the others cut back to 100; a vehicle is not protected; until '!god off' or a
+#                    restart, through round ends and reconnects) and '!flags' (lock / unlock all or one flag, until
+#                    unlock or a restart; set a flag's side).
 # 0.1.1 (2026-12-14) '!bring' (Sagara 18:42 / 19:10: who by a word after the command, vehicles with their crew, a
 #                    rank in front of you, a player by the first 3-4 letters of his nick, any case). '!tp': the target
 #                    is 1 m over the pole's foot (a soldier's position is ~1 m over his feet).
 # 0.1.0 (2026-12-14) first version.
 
-__version__ = 0.11
+__version__ = 0.12
 
 __required_modules__ = {
 	'modmanager': 1.0
@@ -74,13 +109,13 @@ __supported_games__ = {
 	'bfp4f': False
 }
 
-__description__ = 'FL Tools v0.1.1 (ModManager module, test servers only)'
+__description__ = 'FL Tools v0.1.2 (ModManager module, test servers only)'
 
 import bf2
 import host
 import sys
 
-VERSION = '0.1.1'
+VERSION = '0.1.2'
 
 # ------------------------------------------------------------------ settings
 ADMINS = '*'              # names that may use the commands, comma-separated; '*' - anybody; '' - nobody
@@ -129,6 +164,19 @@ MOVE_STEP = 0.1           # s between the steps of a move
 DIRECT_NEAR = 3.0         # m: nearer than this (and within 1 m of height) - one straight step
 ARRIVE_CHECK = 0.25       # s after the last step: there? (else once more straight)
 TP_OK = 2.0               # m: arrived
+GOD_HP = 10000.0          # health of an immortal player
+GOD_EVERY = 0.2           # s: his health put back this often (and the locked flags looked at - see FLAG_WATCH)
+GOD_AFTER_SPAWN = 0.3     # s after his spawn: the first time
+SOLDIER_TYPE = 'Soldier'  # template type of the soldiers (way B)
+SOLDIERS = ('us_light_soldier,us_heavy_soldier,mec_light_soldier,mec_heavy_soldier,ch_light_soldier,'
+            'ch_heavy_soldier')   # way B raises these (and every soldier template seen at a spawn); unknown ones skipped
+CLAMP_HP = 100.0          # way B: the others' maximum when the template cannot be read
+GOD_LOG = 30              # damage lines in the log per immortal player and round
+FLAG_WATCH = 1.0          # s between two looks at the locked flags
+FLAG_RAISE = 1.0          # a locked flag that was being lowered is raised again at this speed (1.0: the pole in 1 s)
+FLAG_TYPE = 'ControlPoint'   # template type of the flags
+SIDES = 'us=2,usa=2,usmc=2,mec=1,ch=1,china=1,pla=1,neutral=0,none=0,white=0'   # words for '!flags <side>'
+SIDE_NAMES = '1=MEC,2=US,0=neutral'   # when the game does not name the sides
 TAG = '[Tools]'
 CHAT_MAX = 170
 LOG_FILE = 'fltools.log'
@@ -138,7 +186,22 @@ S = {'on': 0, 'timers': [], 'ps': {}, 'map': '', 'veh_ok': None, 'veh_how': '', 
      'n': 0,                  # spawner templates made (each '!sup' / '!veh' its own)
      'spawned': [],           # (t, template, spot, name, label) of '!veh'
      'sv_old': None,          # sv.spawnTime before the first change
-     'sv_now': None}
+     'sv_now': None,
+     'tick': None,            # the GOD_EVERY timer
+     'gods': {},              # immortal players: lower name -> name
+     'reset': {},             # no longer immortal, health still to be cut back (lower name -> name)
+     'way': None,             # None (not tried yet), 'A', 'B', 'B?', 'C' - see the top
+     'raised': {},            # way B: soldier template (lower) -> [name, its own maximum (text)]
+     'clamps': 0,             # way B: others cut back
+     'seen': [],              # soldier templates seen at spawns (not in SOLDIERS)
+     'noraise': {},           # soldier templates that cannot be raised (not loaded, no maximum)
+     'lock_all': 0, 'lock_keys': {}, 'lock_skip': {},   # flags locked: all (but lock_skip) and lock_keys
+     'cp_old': {},            # flag template (lower) -> [name, its own unableToChangeTeam] - changed by this module
+     'main': {},              # flag templates that read 1 before any change (main bases)
+     'watch': [],             # locked flags: [cp, key, label, side wanted, set back, held]
+     'lock_ok': None,         # did the flags read 1 after the template lock (1 / 0 / None)
+     'watch_t': -100.0,
+     'round_try': 0}
 
 PI = 3.14159265358979
 
@@ -353,6 +416,18 @@ def soldier_of(p):
 def is_bot(p):
     try:
         return p.isAIPlayer()
+    except:
+        return 0
+
+def health(o):
+    try:
+        return float(o.getDamage())
+    except:
+        return None
+
+def man_down(p):
+    try:
+        return p.isManDown()
     except:
         return 0
 
@@ -708,7 +783,7 @@ def on_enter(player, vehicle=None, *rest):
 
 # ------------------------------------------------------------------ !tp
 def flags_here():
-    # [(key, label, position)] of this map's flags (the game's control points), sorted by label
+    # [(key, label, position, template, cp)] of this map's flags (the game's control points), sorted by label
     try:
         cps = bf2.objectManager.getObjectsOfType(CP_TYPE)
     except:
@@ -738,11 +813,11 @@ def flags_here():
         if label is None:
             label = ' '.join(rest)
             label = label[:1].upper() + label[1:]
-        out.append((label.lower(), key, label, q, t))
+        out.append((label.lower(), key, len(out), label, q, t, cp))
     out.sort()
     res = []
     for row in out:
-        res.append((row[1], row[2], row[3], row[4]))
+        res.append((row[1], row[3], row[4], row[5], row[6]))
     return res
 
 def flag_words(fl):
@@ -750,9 +825,21 @@ def flag_words(fl):
     for k, v in pairs(FLAG_ALIASES):
         aliases[key_of(v)] = k
     out = []
-    for key, label, q, t in fl:
-        out.append(aliases.get(key) or label.lower())
+    for row in fl:
+        out.append(aliases.get(row[0]) or row[1].lower())
     return out
+
+def find_flag(fl, arg):
+    # the row of flags_here() that arg names (key, alias, label or template), or None
+    a = key_of(arg)
+    for k, v in pairs(FLAG_ALIASES):
+        if a == key_of(k):
+            a = key_of(v)
+    found = None
+    for row in fl:
+        if a == row[0] or a == key_of(row[1]) or a == key_of(row[3]):
+            found = row
+    return found
 
 def cmd_tp(p, arg):
     fl = flags_here()
@@ -763,20 +850,14 @@ def cmd_tp(p, arg):
     if not a:
         tell(p, "'!tp <flag>': %s" % ', '.join(flag_words(fl)))
         return
-    for k, v in pairs(FLAG_ALIASES):
-        if a == key_of(k):
-            a = key_of(v)
-    found = None
-    for key, label, q, t in fl:
-        if a == key or a == key_of(label) or a == key_of(t):
-            found = (key, label, q)
+    found = find_flag(fl, arg)
     if found is None:
         tell(p, "no flag '%s' - flags: %s" % (arg, ', '.join(flag_words(fl))))
         return
     me, yaw = feet_and_facing(p)
     if me is None:
         return
-    key, label, cq = found
+    key, label, cq = found[:3]
     d = hdist(me, cq)
     x = cq[0]
     z = cq[2]
@@ -865,6 +946,10 @@ def nick_of(name):
         return name
     return w[-1]
 
+def nick_match(name, key):
+    # key (lower, no spaces) starts his nick or his whole name without spaces
+    return nick_of(name).lower().startswith(key) or name.lower().replace(' ', '').startswith(key)
+
 def is_fixed_gun(t):
     low = t.lower()
     for k in words(FIXED_GUNS, ','):
@@ -922,7 +1007,7 @@ def pick_players(p, arg):
         n = name_of(q)
         if n == me:
             continue
-        if nick_of(n).lower().startswith(key) or n.lower().replace(' ', '').startswith(key):
+        if nick_match(n, key):
             found.append(q)
     if not found:
         tell(p, "no player whose nick starts with '%s'" % arg)
@@ -1040,12 +1125,783 @@ def cmd_bring(p, arg):
         extra = extra + '; left on fixed guns: %d' % len(guns)
     say_all('%s brought %s: %d (%d bots, %d people)%s' % (name_of(p), what, total, bots, total - bots, extra))
 
+# ------------------------------------------------------------------ !god
+def lname(p):
+    return name_of(p).lower()
+
+def god_state(p):
+    st = ps(p)
+    if 'god_log' not in st:
+        st['god_log'] = 0        # damage lines this round
+        st['set_ok'] = 0         # a set this life read back GOD_HP
+        st['full'] = None        # way C: what a set reads back
+        st['seated_told'] = 0
+        st['spawn_t'] = None     # his last spawn (way B: did it come after his template was raised?)
+    return st
+
+def way_text():
+    w = S['way']
+    if w is None:
+        return 'not tried yet (when an immortal player is first on foot)'
+    if w == 'A':
+        return 'A (%d health only for them)' % int(float(GOD_HP))
+    if w == 'B':
+        return 'B (soldier maximum raised, the others cut back to %s)' % clamp_text()
+    if w == 'B?':
+        return 'B, waiting for an immortal player to spawn'
+    return 'C (only healed to full)'
+
+def clamp_text():
+    vals = []
+    for row in S['raised'].values():
+        v = num_text(to_float(row[1], float(CLAMP_HP)))
+        if v not in vals:
+            vals.append(v)
+    return '/'.join(vals) or num_text(float(CLAMP_HP))
+
+def soldier_names():
+    out = []
+    for t in words(SOLDIERS, ',') + S['seen']:
+        if t.lower() not in [x.lower() for x in out]:
+            out.append(t)
+    return out
+
+def raise_template(t):
+    # way B: the soldier template t gets the maximum GOD_HP (its own kept); 1 if it reads GOD_HP afterwards
+    low = t.lower()
+    if low in S['noraise']:
+        return 0
+    a = console('ObjectTemplate.activeSafe %s %s' % (SOLDIER_TYPE, t))
+    if a and bad_answer(a):
+        S['noraise'][low] = 1
+        log('god: soldier template %s: "%s" - not raised' % (t, a))
+        return 0
+    before = console('ObjectTemplate.armor.maxHitPoints')
+    w = before.split()
+    if not w or bad_answer(before) or to_float(w[0], None) is None:
+        S['noraise'][low] = 1
+        log('god: %s armor.maxHitPoints reads "%s" - not raised' % (t, before))
+        return 0
+    if low not in S['raised']:
+        S['raised'][low] = [t, w[0], now()]
+    if to_float(w[0], 0.0) >= float(GOD_HP) - 0.5:
+        return 1
+    console('ObjectTemplate.armor.maxHitPoints %s' % num_text(float(GOD_HP)))
+    back = console('ObjectTemplate.armor.maxHitPoints')
+    S['raised'][low][2] = now()          # soldiers made from now on have the new maximum
+    ok = to_float((back.split() or ['x'])[0], 0.0) >= float(GOD_HP) - 0.5
+    log('god: soldier template %s: armor.maxHitPoints %s -> %s, reads "%s" (its own: %s)' % (t, before,
+        num_text(float(GOD_HP)), back, S['raised'][low][1]))
+    if not ok:
+        console('ObjectTemplate.armor.maxHitPoints %s' % S['raised'][low][1])
+        del S['raised'][low]
+        S['noraise'][low] = 1
+    return ok
+
+def raise_all():
+    n = 0
+    for t in soldier_names():
+        n = n + raise_template(t)
+    return n
+
+def lower_templates(why):
+    # the raised templates get their own maximum back
+    n = 0
+    for low in list(S['raised'].keys()):
+        t, old = S['raised'][low][:2]
+        a = console('ObjectTemplate.activeSafe %s %s' % (SOLDIER_TYPE, t))
+        if not (a and bad_answer(a)):
+            console('ObjectTemplate.armor.maxHitPoints %s' % old)
+            n = n + 1
+        del S['raised'][low]
+    if n:
+        log('god: %d soldier template(s) back to their own maximum (%s)' % (n, why))
+
+def own_max(s):
+    # the maximum of soldier s as the map made it (way B: his template's own)
+    row = S['raised'].get(tpl(s).lower())
+    if row is not None:
+        return to_float(row[1], float(CLAMP_HP))
+    return float(CLAMP_HP)
+
+def set_hp(p, s, v):
+    try:
+        s.setDamage(float(v))
+    except:
+        log('setDamage on %s failed: %s' % (name_of(p), err_text()))
+        return None
+    return health(s)
+
+def on_foot_soldier(p):
+    # his soldier when he is alive, not down and on foot; else None
+    if not alive(p) or man_down(p):
+        return None
+    inv, v = in_vehicle(p)
+    if inv:
+        return None
+    return soldier_of(p)
+
+def go_way_b(p, s, why):
+    # every soldier template gets the maximum GOD_HP; 'B' when his soldier then takes it, else 'B?' (his next spawn)
+    n = raise_all()
+    if not n or tpl(s).lower() not in S['raised']:
+        go_way_c(p, s, 'his soldier template %s could not be raised' % tpl(s))
+        return
+    back = set_hp(p, s, GOD_HP)
+    if back is not None and back >= float(GOD_HP) - 1.0:
+        S['way'] = 'B'
+        god_state(p)['set_ok'] = 1
+        log('god: way B (%s): %s reads %s after the templates were raised' % (why, name_of(p), num_text(back)))
+        say_all("immortality: way B - the soldiers' maximum is raised to %d, the others are kept at %s" %
+                (int(float(GOD_HP)), clamp_text()))
+    else:
+        S['way'] = 'B?'
+        log("god: way B? (%s): %d template(s) read %d but %s still reads %s - waiting for an immortal player's "
+            "spawn" % (why, n, int(float(GOD_HP)), name_of(p), num_text(back)))
+        say_all("immortality: the soldiers' maximum is raised - %s gets %d health from his next spawn" %
+                (name_of(p), int(float(GOD_HP))))
+
+def go_way_c(p, s, why):
+    S['way'] = 'C'
+    clamp_all('way C')
+    lower_templates('way C')
+    log('god: way C (%s): immortal players are only healed to full' % why)
+    say_all('immortality: the game does not take more health (%s) - immortal players are only healed to full every '
+            '%s s' % (why, num_text(float(GOD_EVERY))))
+
+def probe(p, s, h):
+    back = set_hp(p, s, GOD_HP)
+    if back is not None and back >= float(GOD_HP) - 1.0:
+        S['way'] = 'A'
+        god_state(p)['set_ok'] = 1
+        log('god: way A - %s health %s -> set %d, reads %s with the maximum untouched' % (name_of(p), num_text(h),
+            int(float(GOD_HP)), num_text(back)))
+        say_all('immortality: way A - immortal players have %d health, nobody else is changed' % int(float(GOD_HP)))
+        return
+    log('god: %s health %s -> set %d, reads %s: the game keeps its maximum' % (name_of(p), num_text(h),
+        int(float(GOD_HP)), num_text(back)))
+    go_way_b(p, s, 'one soldier cannot go over the maximum')
+
+def keep_god(p):
+    s = on_foot_soldier(p)
+    st = god_state(p)
+    if s is None:
+        if alive(p) and not man_down(p) and not st['seated_told']:
+            st['seated_told'] = 1
+            log('god: %s is in a vehicle - his health is left alone (health %s)' % (name_of(p),
+                num_text(health(soldier_of(p)))))
+        return
+    st['seated_told'] = 0
+    h = health(s)
+    if h is None or h <= 0:
+        return
+    w = S['way']
+    if w is None:
+        probe(p, s, h)
+        return
+    if w == 'C':
+        full = st['full']
+        if full is not None and h >= full - 0.5:
+            return
+        st['full'] = set_hp(p, s, GOD_HP)
+        return
+    if h >= float(GOD_HP) - 0.5:
+        return
+    if st['set_ok'] and h <= own_max(s) + 0.5:
+        # it held GOD_HP this life and is now at the maximum or under it: the game cut it
+        log('god: %s had %d and now reads %s - the game cut it to its maximum' % (name_of(p), int(float(GOD_HP)),
+            num_text(h)))
+        st['set_ok'] = 0
+        if w == 'A':
+            go_way_b(p, s, 'way A did not hold')
+        else:
+            go_way_c(p, s, 'way B did not hold')
+        return
+    back = set_hp(p, s, GOD_HP)
+    if back is None:
+        return
+    if back < float(GOD_HP) - 1.0:
+        if w == 'A':
+            go_way_b(p, s, 'way A did not take for %s' % name_of(p))
+            return
+        # way B: a soldier made before his template was raised keeps the old maximum - wait for his next spawn
+        row = S['raised'].get(tpl(s).lower())
+        if row is None:
+            if raise_template(tpl(s)):
+                log('god: %s has a new soldier template %s - raised; his next spawn takes it' % (name_of(p),
+                    tpl(s)))
+            return
+        if st['spawn_t'] is not None and row[2] < st['spawn_t']:
+            log('god: %s spawned after %s was raised and still reads %s' % (name_of(p), tpl(s), num_text(back)))
+            go_way_c(p, s, 'not even after a spawn')
+        return
+    if w == 'B?':
+        S['way'] = 'B'
+        log('god: way B works: %s reads %s after his spawn' % (name_of(p), num_text(back)))
+        say_all('immortality: way B works - %s has %d health' % (name_of(p), int(float(GOD_HP))))
+    first = not st['set_ok']
+    st['set_ok'] = 1
+    if first:
+        return
+    if st['god_log'] < int(GOD_LOG):
+        st['god_log'] = st['god_log'] + 1
+        log('god: %s took %s - health %s -> %d, reads %s%s' % (name_of(p), num_text(float(GOD_HP) - h), num_text(h),
+            int(float(GOD_HP)), num_text(back), (st['god_log'] == int(GOD_LOG) and ' (no more such lines for him '
+            'this round)') or ''))
+
+def clamp_one(p):
+    # back to his own maximum when he is over it (way B: medics and crates heal up to the raised maximum);
+    # 0 when he cannot be looked at now (dead, down, in a vehicle)
+    s = on_foot_soldier(p)
+    if s is None:
+        return 0
+    h = health(s)
+    m = own_max(s)
+    if h is None or h <= m + 0.5:
+        return 1
+    set_hp(p, s, m)
+    S['clamps'] = S['clamps'] + 1
+    if S['clamps'] <= 20:
+        log('god: %s health %s -> %s (not immortal)%s' % (name_of(p), num_text(h), num_text(m), (S['clamps'] == 20
+            and ' (no more such lines)') or ''))
+    return 1
+
+def clamp_all(why):
+    try:
+        L = bf2.playerManager.getPlayers()
+    except:
+        L = []
+    for p in L:
+        if lname(p) in S['gods']:
+            continue
+        if not clamp_one(p) and alive(p):
+            S['reset'][lname(p)] = name_of(p)
+
+def god_tick():
+    if not S['gods'] and not S['raised'] and not S['reset']:
+        return
+    try:
+        L = bf2.playerManager.getPlayers()
+    except:
+        return
+    for p in L:
+        n = lname(p)
+        try:
+            if n in S['gods']:
+                keep_god(p)
+            elif n in S['reset']:
+                if not alive(p) or clamp_one(p):
+                    del S['reset'][n]
+            elif S['raised']:
+                clamp_one(p)
+        except:
+            log('god %s: %s' % (name_of(p), err_text()))
+
+def god_off_one(n):
+    name = S['gods'][n]
+    del S['gods'][n]
+    S['reset'][n] = name
+    return name
+
+def no_gods_left(why):
+    if S['gods']:
+        return
+    if S['raised']:
+        clamp_all(why)
+        lower_templates(why)
+    if S['way'] in ('B', 'B?'):
+        S['way'] = None      # tried again with the next immortal player
+
+def cmd_god(p, arg):
+    a = str(arg).strip()
+    low = a.lower()
+    me = name_of(p)
+    if low == 'list':
+        names = list(S['gods'].values())
+        names.sort()
+        tell(p, 'immortal: %s; way %s' % (', '.join(names) or 'nobody', way_text()))
+        return
+    if low == 'off' or low.startswith('off '):
+        rest = a[3:].strip()
+        rl = rest.lower().replace(' ', '')
+        if not rest:
+            if lname(p) not in S['gods']:
+                tell(p, 'you are not immortal')
+                return
+            god_off_one(lname(p))
+            say_all('%s is mortal again' % me)
+        elif rl == 'all':
+            if not S['gods']:
+                tell(p, 'nobody is immortal')
+                return
+            names = []
+            for n in list(S['gods'].keys()):
+                names.append(god_off_one(n))
+            names.sort()
+            say_all('nobody is immortal now (by %s): %s' % (me, ', '.join(names)))
+        else:
+            if len(rl) < int(NICK_MIN):
+                tell(p, "'!god off <first %d+ letters of a nick>' or '!god off all'" % int(NICK_MIN))
+                return
+            found = []
+            for n, name in S['gods'].items():
+                if nick_match(name, rl):
+                    found.append(n)
+            if not found:
+                tell(p, "nobody immortal whose nick starts with '%s'" % rest)
+                return
+            if len(found) > 1:
+                names = []
+                for n in found:
+                    names.append(S['gods'][n])
+                names.sort()
+                tell(p, 'several: %s - type more letters' % ', '.join(names))
+                return
+            name = god_off_one(found[0])
+            say_all('%s is mortal again (by %s)' % (name, me))
+        log('god off by %s ("%s"); immortal now: %s' % (me, a, ', '.join(S['gods'].values()) or 'nobody'))
+        no_gods_left('nobody immortal')
+        god_tick()
+        return
+    if not a:
+        q = p
+    else:
+        key = low.replace(' ', '')
+        if len(key) < int(NICK_MIN):
+            tell(p, "'!god' (you), '!god <first %d+ letters of a nick>', '!god off [nick|all]', '!god list'" %
+                 int(NICK_MIN))
+            return
+        try:
+            L = bf2.playerManager.getPlayers()
+        except:
+            L = []
+        found = []
+        for x in L:
+            if nick_match(name_of(x), key):
+                found.append(x)
+        if not found:
+            tell(p, "no player whose nick starts with '%s'" % a)
+            return
+        if len(found) > 1:
+            names = []
+            for x in found:
+                names.append(name_of(x))
+            tell(p, 'several: %s - type more letters' % ', '.join(names))
+            return
+        q = found[0]
+    n = lname(q)
+    if n in S['gods']:
+        tell(p, '%s is immortal already' % name_of(q))
+        return
+    S['gods'][n] = name_of(q)
+    if n in S['reset']:
+        del S['reset'][n]
+    st = god_state(q)
+    st['set_ok'] = 0
+    note = ''
+    if not alive(q):
+        note = ' - from his next spawn'
+    elif in_vehicle(q)[0]:
+        note = ' - not while he is in a vehicle'
+    by = ''
+    if q is not p:
+        by = ' (by %s)' % me
+    say_all('%s is immortal now%s%s' % (name_of(q), by, note))
+    log('god on for %s by %s; immortal now: %s; way %s' % (name_of(q), me, ', '.join(S['gods'].values()),
+        way_text()))
+    keep_god(q)
+
+def god_spawn(p):
+    if lname(p) not in S['gods'] or not S['on']:
+        return
+    keep_god(p)
+
+# ------------------------------------------------------------------ !flags
+def side_name(t):
+    try:
+        t = int(t)
+    except:
+        return '?'
+    if t in (1, 2):
+        try:
+            n = str(bf2.gameLogic.getTeamName(t)).strip()
+            if n and n.lower() != 'none':
+                return n
+        except:
+            pass
+    for k, v in pairs(SIDE_NAMES):
+        if k == str(t):
+            return v
+    return str(t)
+
+def side_of_word(w):
+    w = key_of(w)
+    if w in ('0', '1', '2'):
+        return int(w)
+    for k, v in pairs(SIDES):
+        if key_of(k) == w:
+            try:
+                return int(v)
+            except:
+                return None
+    for t in (1, 2):
+        if key_of(side_name(t)) == w:
+            return t
+    return None
+
+def cp_get(cp, name):
+    try:
+        return cp.cp_getParam(name)
+    except:
+        return None
+
+def cp_set(cp, name, v):
+    try:
+        cp.cp_setParam(name, v)
+        return 1
+    except:
+        log('flag: cp_setParam %s %s failed: %s' % (name, v, err_text()))
+        return 0
+
+def flag_team(cp):
+    try:
+        return int(cp_get(cp, 'team'))
+    except:
+        return None
+
+def is_locked(key):
+    if S['lock_keys'].get(key):
+        return 1
+    return S['lock_all'] and not S['lock_skip'].get(key)
+
+def any_lock():
+    return S['lock_all'] or S['lock_keys']
+
+def word_of(row):
+    for k, v in pairs(FLAG_ALIASES):
+        if key_of(v) == row[0]:
+            return k
+    return row[1].lower()
+
+def tpl_lock(name, want):
+    # a flag template: want 1 - unableToChangeTeam 1 (its own kept); want 0 - its own back. -> what it reads
+    low = name.lower()
+    a = console('ObjectTemplate.activeSafe %s %s' % (FLAG_TYPE, name))
+    if a and bad_answer(a):
+        log('flag template %s: "%s" - left alone' % (name, a))
+        if not want and low in S['cp_old']:
+            del S['cp_old'][low]
+        return None
+    cur = (console('ObjectTemplate.unableToChangeTeam').split() or ['?'])[0]
+    if want:
+        if low not in S['cp_old']:
+            if cur == '1':
+                S['main'][low] = 1
+                return '1'
+            if cur != '0':
+                log('flag template %s: unableToChangeTeam reads "%s" - left alone' % (name, cur))
+                return None
+            S['cp_old'][low] = [name, cur]
+        if cur != '1':
+            console('ObjectTemplate.unableToChangeTeam 1')
+            cur = (console('ObjectTemplate.unableToChangeTeam').split() or ['?'])[0]
+        return cur
+    row = S['cp_old'].get(low)
+    if row is None:
+        return cur
+    console('ObjectTemplate.unableToChangeTeam %s' % row[1])
+    del S['cp_old'][low]
+    return (console('ObjectTemplate.unableToChangeTeam').split() or ['?'])[0]
+
+def hold_speed(rec, quiet=0):
+    # a locked flag: a side's flag being lowered is raised again; a neutral one does not move
+    cp = rec[0]
+    want = rec[3]
+    try:
+        sp = float(cp_get(cp, 'takeOverChangePerSecond'))
+    except:
+        return
+    fix = None
+    if want in (1, 2) and sp < 0:
+        fix = float(FLAG_RAISE)
+    elif want == 0 and sp != 0:
+        fix = 0.0
+    if fix is None:
+        return
+    if cp_set(cp, 'takeOverChangePerSecond', fix):
+        rec[5] = rec[5] + 1
+        if rec[5] <= 3 and not quiet:
+            log('flag %s was moving (%.3f a second) - set to %s' % (rec[2], sp, num_text(fix)))
+
+def apply_locks(why):
+    # the locks as wanted on this map's flags -> (flags locked now, flags unlocked now)
+    fl = flags_here()
+    want = {}
+    rows = {}
+    for row in fl:
+        low = row[3].lower()
+        rows.setdefault(low, []).append(row)
+        if is_locked(row[0]):
+            want[low] = 1
+        else:
+            want.setdefault(low, 0)
+    old_keys = {}
+    for rec in S['watch']:
+        old_keys[rec[1]] = rec
+    watch = []
+    locked = []
+    unlocked = []
+    reads = []
+    all_ok = None
+    for low, w in want.items():
+        if w:
+            r = tpl_lock(rows[low][0][3], 1)
+            obj = cp_get(rows[low][0][4], 'unableToChangeTeam')
+            reads.append('%s: template %s, flag %s' % (rows[low][0][3], r, obj))
+            for row in rows[low]:
+                rec = old_keys.get(row[0])
+                if rec is None or rec[0] is not row[4]:
+                    rec = [row[4], row[0], row[1], flag_team(row[4]), 0, 0]
+                    if not is_locked(row[0]):
+                        log('flag %s shares its template %s with a locked flag: locked too' % (row[1], row[3]))
+                watch.append(rec)
+                if row[0] not in old_keys:
+                    locked.append(row[1])
+                hold_speed(rec)
+            try:
+                ok = int(obj) == 1
+            except:
+                ok = 0
+            if all_ok is None or not ok:
+                all_ok = ok
+        else:
+            if low in S['cp_old']:
+                r = tpl_lock(rows[low][0][3], 0)
+                reads.append('%s: back to %s' % (rows[low][0][3], r))
+            for row in rows[low]:
+                if row[0] in old_keys:
+                    unlocked.append(row[1])
+    S['watch'] = watch
+    S['lock_ok'] = all_ok
+    log('flags (%s): %d locked%s%s' % (why, len(watch), (locked and ', now: ' + ', '.join(locked)) or '',
+        (unlocked and '; unlocked now: ' + ', '.join(unlocked)) or ''))
+    if reads:
+        log('  unableToChangeTeam: ' + '; '.join(reads))
+    return locked, unlocked
+
+def watch_flags():
+    n = 0
+    for rec in S['watch']:
+        cp = rec[0]
+        t = flag_team(cp)
+        if t is None:
+            continue
+        n = n + 1
+        if rec[3] is None:
+            rec[3] = t
+        if t != rec[3]:
+            if cp_set(cp, 'team', rec[3]) and cp_set(cp, 'flag', rec[3]):
+                rec[4] = rec[4] + 1
+                if rec[4] <= 3:
+                    log('flag %s (locked) went to %s - set back to %s' % (rec[2], side_name(t), side_name(rec[3])))
+        hold_speed(rec)
+    return n
+
+def set_side(row, t):
+    cp = row[4]
+    before = flag_team(cp)
+    ok = cp_set(cp, 'team', t) and cp_set(cp, 'flag', t)
+    if t in (1, 2):
+        cp_set(cp, 'takeOverChangePerSecond', float(FLAG_RAISE))
+    else:
+        cp_set(cp, 'takeOverChangePerSecond', 0.0)
+    after = flag_team(cp)
+    for rec in S['watch']:
+        if rec[0] is cp:
+            rec[3] = t
+    log('flag %s: side %s -> %s (reads %s)' % (row[1], side_name(before), side_name(t), side_name(after)))
+    return ok and after == t
+
+def is_main(row):
+    low = row[3].lower()
+    if S['main'].get(low):
+        return 1
+    if low in S['cp_old']:
+        return 0
+    try:
+        return int(cp_get(row[4], 'unableToChangeTeam')) == 1
+    except:
+        return 0
+
+def flags_text(fl):
+    out = []
+    for row in fl:
+        t = flag_team(row[4])
+        x = '%s %s' % (word_of(row), side_name(t))
+        if is_locked(row[0]):
+            x = x + ' (locked)'
+        elif is_main(row):
+            x = x + ' (main base)'
+        out.append(x)
+    return ', '.join(out)
+
+def lock_note():
+    if S['lock_ok'] == 0:
+        return ' - the game did not take the lock: the script puts them back every %s s' % num_text(float(GOD_EVERY))
+    return ''
+
+def cmd_flags(p, arg):
+    fl = flags_here()
+    if not fl:
+        tell(p, 'no flags on this map')
+        return
+    w = str(arg).split(None, 1)
+    sub = ''
+    rest = ''
+    if w:
+        sub = w[0].lower()
+    if len(w) > 1:
+        rest = w[1].strip()
+    me = name_of(p)
+    if not sub:
+        tell(p, 'flags: %s' % flags_text(fl))
+        return
+    usage = ("'!flags', '!flags lock|unlock [flag|all]', '!flags us|mec|neutral <flag|all>' - flags: %s" %
+             ', '.join(flag_words(fl)))
+    allw = key_of(rest) in ('', 'all')
+    if sub in ('lock', 'unlock'):
+        if allw:
+            if sub == 'lock':
+                S['lock_all'] = 1
+                S['lock_skip'] = {}
+                apply_locks('lock all by %s' % me)
+                say_all('flags locked: nobody can take them (by %s)%s' % (me, lock_note()))
+            else:
+                S['lock_all'] = 0
+                S['lock_skip'] = {}
+                S['lock_keys'] = {}
+                apply_locks('unlock all by %s' % me)
+                say_all('flags unlocked: they can be taken again (by %s)' % me)
+            return
+        row = find_flag(fl, rest)
+        if row is None:
+            tell(p, "no flag '%s' - flags: %s" % (rest, ', '.join(flag_words(fl))))
+            return
+        key = row[0]
+        if sub == 'lock':
+            if is_locked(key):
+                tell(p, '%s is locked already' % row[1])
+                return
+            if S['lock_all']:
+                if key in S['lock_skip']:
+                    del S['lock_skip'][key]
+            else:
+                S['lock_keys'][key] = 1
+            apply_locks('lock %s by %s' % (row[1], me))
+            say_all('%s locked: nobody can take it (by %s)%s' % (row[1], me, lock_note()))
+        else:
+            if not is_locked(key):
+                if is_main(row):
+                    tell(p, '%s is a main base: the map does not let it be taken' % row[1])
+                else:
+                    tell(p, '%s is not locked' % row[1])
+                return
+            if key in S['lock_keys']:
+                del S['lock_keys'][key]
+            if S['lock_all']:
+                S['lock_skip'][key] = 1
+            apply_locks('unlock %s by %s' % (row[1], me))
+            say_all('%s unlocked: it can be taken again (by %s)' % (row[1], me))
+        return
+    t = side_of_word(sub)
+    if t is None or not rest:
+        tell(p, usage)
+        return
+    if allw:
+        done = []
+        left = []
+        bad = []
+        for row in fl:
+            if is_main(row):
+                left.append(word_of(row))
+                continue
+            if set_side(row, t):
+                done.append(row[1])
+            else:
+                bad.append(row[1])
+        line = 'all flags are %s now (by %s)' % (side_name(t), me)
+        if left:
+            line = line + ', main bases left: %s' % ', '.join(left)
+        if bad:
+            line = line + '; could not change: %s (see %s)' % (', '.join(bad), LOG_FILE)
+        say_all(line)
+        return
+    row = find_flag(fl, rest)
+    if row is None:
+        tell(p, "no flag '%s' - flags: %s" % (rest, ', '.join(flag_words(fl))))
+        return
+    if set_side(row, t):
+        say_all('%s is %s now (by %s)' % (row[1], side_name(t), me))
+    else:
+        tell(p, '%s could not be changed - see %s' % (row[1], LOG_FILE))
+
+def round_flags(tries):
+    if not S['on'] or not any_lock():
+        return
+    if not flags_here() and tries < 10:
+        later(2.0, round_flags, tries + 1)
+        return
+    S['watch'] = []
+    apply_locks('round start')
+
+# ------------------------------------------------------------------ the tick
+def tick(data=None):
+    if not S['on']:
+        return
+    try:
+        god_tick()
+    except:
+        log('god: ' + err_text())
+    try:
+        if S['watch']:
+            t = now()
+            every = float(FLAG_WATCH)
+            if S['lock_ok'] == 0:
+                every = 0.0
+            if t - S['watch_t'] >= every - 0.001:
+                S['watch_t'] = t
+                watch_flags()
+    except:
+        log('flags: ' + err_text())
+
+def on_spawn(player, *rest):
+    if not S['on']:
+        return
+    try:
+        if lname(player) in S['gods']:
+            st = god_state(player)
+            st['set_ok'] = 0
+            st['full'] = None
+            st['spawn_t'] = now()        # his soldier is made: a template raised from now on is for his next one
+            later(float(GOD_AFTER_SPAWN), god_spawn, player)
+        s = soldier_of(player)
+        t = tpl(s)
+        if s is not None and t != '?' and t.lower() not in [x.lower() for x in soldier_names()]:
+            S['seen'].append(t)
+            log('new soldier template seen: %s' % t)
+            if S['way'] in ('B', 'B?'):
+                raise_template(t)
+    except:
+        log('PlayerSpawn: ' + err_text())
+
 # ------------------------------------------------------------------ chat
 HELP = ("'!sup' - a supply crate in front of you; '!respawn [s|default]' - the respawn time; '!veh [name]' - a "
         "vehicle of this map in front of you; '!tp [flag]' - to a flag (gas, train, hotel ...); '!bring [bots|"
-        "people|team|enemy|<nick>]' - everybody (or them) to you")
+        "people|team|enemy|<nick>]' - everybody (or them) to you; '!god [nick|off [nick|all]|list]' - immortal; "
+        "'!flags [lock|unlock [flag|all]]', '!flags us|mec|neutral <flag|all>' - flags nobody can take, a flag's "
+        "side")
 
-COMMANDS = ('!sup', '!respawn', '!veh', '!tp', '!bring', '!tools')
+COMMANDS = ('!sup', '!respawn', '!veh', '!tp', '!bring', '!god', '!flags', '!tools')
 
 def on_chat(playerId, text, channel=None, flags=None):
     if not S['on']:
@@ -1083,6 +1939,10 @@ def on_chat(playerId, text, channel=None, flags=None):
             cmd_tp(p, arg)
         elif cmd == '!bring':
             cmd_bring(p, arg)
+        elif cmd == '!god':
+            cmd_god(p, arg)
+        elif cmd == '!flags':
+            cmd_flags(p, arg)
         else:
             tell(p, HELP)
     except:
@@ -1097,6 +1957,19 @@ def on_status(status):
             S['veh_ok'] = None
             S['spawned'] = []
             log('round on %s' % map_name())
+            for st in S['ps'].values():
+                if 'god_log' in st:
+                    st['god_log'] = 0
+            if S['gods']:
+                names = list(S['gods'].values())
+                names.sort()
+                log('immortal: %s; way %s' % (', '.join(names), way_text()))
+            S['noraise'] = {}            # another map may have them
+            if S['way'] in ('B', 'B?'):
+                raise_all()
+            S['watch'] = []
+            if any_lock():
+                later(1.0, round_flags, 0)
     except:
         log('status: ' + err_text())
 
@@ -1105,7 +1978,7 @@ def fltools_init():
         return
     S['on'] = 1
     log('fltools %s loaded on %s (admins: %s) - FOR A TEST SERVER ONLY' % (VERSION, map_name(), ADMINS or 'nobody'))
-    for ev, fn in (('ChatMessage', on_chat), ('EnterVehicle', on_enter)):
+    for ev, fn in (('ChatMessage', on_chat), ('EnterVehicle', on_enter), ('PlayerSpawn', on_spawn)):
         try:
             host.registerHandler(ev, fn, 1)
         except:
@@ -1114,6 +1987,12 @@ def fltools_init():
         host.registerGameStatusHandler(on_status)
     except:
         log('could not register the status handler: ' + err_text())
+    try:
+        t = bf2.Timer(tick, float(GOD_EVERY), 1, None)
+        t.setRecurring(float(GOD_EVERY))
+        S['tick'] = t
+    except:
+        log('could not make the timer: ' + err_text())
 
 # ------------------------------------------------------------------ ModManager interface
 configDefaults = {}
@@ -1122,7 +2001,9 @@ for _k in ['ADMINS', 'CRATE', 'SUP_AHEAD', 'SUP_UP', 'SUP_SINK_AFTER', 'SUP_EVER
            'CHECK_AFTER', 'FLAG_ALIASES', 'FLAG_NAMES', 'CP_TYPE', 'TP_OFFSET', 'SOLDIER_UP', 'TP_UP', 'BRING_AHEAD',
            'BRING_GAP', 'BRING_ROW', 'BRING_ROW_GAP', 'VEH_BRING_AHEAD', 'VEH_BRING_GAP', 'VEH_BRING_ROW',
            'VEH_BRING_ROW_GAP', 'VEH_BRING_UP', 'FIXED_GUNS', 'NICK_MIN', 'BRING_EVERY', 'SKY', 'MOVE_STEP',
-           'DIRECT_NEAR', 'ARRIVE_CHECK', 'TP_OK', 'TAG', 'CHAT_MAX', 'LOG_FILE']:
+           'DIRECT_NEAR', 'ARRIVE_CHECK', 'TP_OK', 'GOD_HP', 'GOD_EVERY', 'GOD_AFTER_SPAWN', 'SOLDIER_TYPE',
+           'SOLDIERS', 'CLAMP_HP', 'GOD_LOG', 'FLAG_WATCH', 'FLAG_RAISE', 'FLAG_TYPE', 'SIDES', 'SIDE_NAMES', 'TAG',
+           'CHAT_MAX', 'LOG_FILE']:
     configDefaults[_k] = globals()[_k]
 
 class FLTools( object ):
@@ -1144,12 +2025,13 @@ class FLTools( object ):
         for k in ('SUP_AHEAD', 'SUP_UP', 'SUP_SINK_AFTER', 'SUP_EVERY', 'VEH_UP', 'VEH_EVERY', 'AHEAD_DEFAULT',
                   'LOCK_AFTER', 'CHECK_AFTER', 'TP_OFFSET', 'SOLDIER_UP', 'TP_UP', 'BRING_AHEAD', 'BRING_GAP',
                   'BRING_ROW_GAP', 'VEH_BRING_AHEAD', 'VEH_BRING_GAP', 'VEH_BRING_ROW_GAP', 'VEH_BRING_UP', 'BRING_EVERY',
-                  'SKY', 'MOVE_STEP', 'DIRECT_NEAR', 'ARRIVE_CHECK', 'TP_OK'):
+                  'SKY', 'MOVE_STEP', 'DIRECT_NEAR', 'ARRIVE_CHECK', 'TP_OK', 'GOD_HP', 'GOD_EVERY',
+                  'GOD_AFTER_SPAWN', 'CLAMP_HP', 'FLAG_WATCH', 'FLAG_RAISE'):
             try:
                 g[k] = float(g[k])
             except:
                 g[k] = configDefaults[k]
-        for k in ('RESPAWN_MAX', 'SPAWNER_LOCK', 'CHAT_MAX', 'BRING_ROW', 'VEH_BRING_ROW', 'NICK_MIN'):
+        for k in ('RESPAWN_MAX', 'SPAWNER_LOCK', 'CHAT_MAX', 'BRING_ROW', 'VEH_BRING_ROW', 'NICK_MIN', 'GOD_LOG'):
             try:
                 g[k] = int(g[k])
             except:
@@ -1163,6 +2045,17 @@ class FLTools( object ):
 
     def shutdown( self ):
         self.__state = 2
+        if S['on']:
+            try:
+                lower_templates('the module stops')
+            except:
+                pass
+            try:
+                for low in list(S['cp_old'].keys()):
+                    tpl_lock(S['cp_old'][low][0], 0)
+                log('fltools stops: flag templates and soldier templates back as they were')
+            except:
+                pass
         S['on'] = 0
         for t in S['timers'][:]:
             try:
@@ -1170,6 +2063,12 @@ class FLTools( object ):
             except:
                 pass
         S['timers'] = []
+        if S['tick'] is not None:
+            try:
+                S['tick'].destroy()
+            except:
+                pass
+            S['tick'] = None
 
     def update( self ):
         pass
