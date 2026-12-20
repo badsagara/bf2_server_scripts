@@ -1,11 +1,11 @@
-# mm_fltrace.py - FL Trace 0.2.0: a record of each round for catching cheaters - what the game's demo does not hold.
+# mm_fltrace.py - FL Trace 0.2.1: a record of each round for catching cheaters - what the game's demo does not hold.
 # A Multiplay ModManager module (ModManager 1.0 or later, Python 2.3 of BF2 1.5). Standalone (not on mm_flbus).
 # It never asks the game for all objects of a type (getObjectsOfType).
 #
 # Sagara 19.12.2026: "a script that records the data more precisely ... to catch cheaters on the server, to have more
-# information for analysis". The demo already holds the positions, where each soldier looks (heading and pitch), his
-# stance, speed, trigger presses and magazine count, the kills - the server's Python cannot read the pitch at all, so
-# this module records only what the demo lacks, to be put together with the demo on the site:
+# information for analysis". The demo already holds the positions, where each soldier looks (heading and pitch, the
+# heading in 0.18 deg steps), his stance, speed, trigger presses and magazine count, the kills, so this module records
+# mostly what the demo lacks, to be put together with the demo on the site:
 #   - every hit: each living soldier's health read every server frame (~30 a second); a change is written with the
 #     time, the new health and (when it went down) where he stood. Who hit him: from the demo (who fired at him then).
 #     The size of each loss tells the weapon and the body part (head x3) - for non-lethal hits too, which the demo
@@ -27,10 +27,15 @@
 #     (ValidatePlayerNameResponse), squads, squad leaders and the commander for everybody (the demo: one slot only),
 #     vehicles destroyed and by whom;
 #   - (0.2.0) each player's CD-key hash (from admin.listPlayers) - into the private file only: a new BF2Hub account
-#     of the same game copy has the same hash.
+#     of the same game copy has the same hash;
+#   - (0.2.1) the server's own view of each soldier on foot, read every frame (in 0.05 deg steps): the soldier's
+#     heading plus his camera's turn from it, and the camera's pitch. Kept for AIM_KEEP s and written only around
+#     fights (M lines): the AIM_KEEP s before each hit he makes on an enemy, each hit on him and each kill (killer and
+#     victim). The aim probe of 19.12 (test server) matched it to the demo's view: 0.09 deg / 0.03 deg apart when still.
 # Sagara's answers 19.12: bullets later, after the load is known; the chat recorded; the PID and the IP address; the
 # round files into a folder of their own, publishing them comes later. 08:20: "do everything" (the counters, the
-# CD-key hash, the spotter, BF2Hub's check, squads, the commander, vehicles destroyed, an aim probe).
+# CD-key hash, the spotter, BF2Hub's check, squads, the commander, vehicles destroyed, an aim probe). 20.12: the
+# server's view only in the 3 s before each hit and kill (his choice of three); the empty round at the start fixed.
 # What the server's Python can and cannot read: claude/openbf2-python-api-2026-12-19.md (OpenBF2 code).
 #
 # Two kinds of files:
@@ -65,26 +70,40 @@
 #   O  t  team  old  new            the commander changed (player idx, -1 none)
 #   W  t  vehicle  attacker  x  h  z   a vehicle destroyed (attacker -1: none)
 #   I  t  idx  pid  result  verified_nick  reported_nick      BF2Hub's check of his nick / PID (only when it ran)
+#   M  t  idx  yaw  pitch           (0.2.1) his view as the server has it, degrees: yaw as the demo's heading, pitch
+#                                   + up. Only around fights: the AIM_KEEP s before each hit he makes on an enemy (his
+#                                   hit counter went up: a B line with +hits), each hit on him (H going down) and each
+#                                   kill (killer and victim). Written in a block AFTER the line that called for it, so
+#                                   these t are EARLIER than the lines around them - sort by t when reading. In a block
+#                                   a sample only when the view moved (0.01 deg); a block's last sample always, and its
+#                                   first when it does not go on from his block before (0.2 s). On foot only.
 #   N  t  frames  avg_ms  max_ms  reads  step       the module's own load (every LOAD_EVERY s)
 #   Z  t  ...                       the round's end
 #
 # The load: one getDamage per living soldier a frame (and isAlive first: the game is never asked about a soldier who
 # is not alive - baseshield 2.0.1), the rest from the game's events. The module measures its own time in every frame;
 # when it takes more than BUDGET_MS on average (10 s), it reads each soldier every 2nd frame (then 3rd ... STEP_MAX),
-# and back when it is cheap again. The N lines and fltrace.log say how it went.
+# and back when it is cheap again. The N lines and fltrace.log say how it went. (0.2.1) With AIM 1, two getRotation
+# a soldier on foot in the same frames (his soldier and its camera), counted in the same budget.
 #
 # INSTALL
 #   1. Copy this file to <server folder>/admin/modules/mm_fltrace.py
 #   2. Make the folder <server folder>/fltrace (by hand: the server's Python cannot make folders). Without it the round
 #      files go into the server folder itself (fltrace.log says so).
 #   3. modmanager.con:  modmanager.loadModule "mm_fltrace"
-#   4. Restart the server; fltrace.log (server folder) should say "fltrace 0.2.0 loaded".
+#   4. Restart the server; fltrace.log (server folder) should say "fltrace 0.2.1 loaded".
+#   Paths may be absolute (a Docker volume):  mm_fltrace.OUT_DIR "/volume/fltrace"  - the same for LOG_FILE and
+#   PRIVATE_FILE (keep PRIVATE_FILE out of OUT_DIR: the round files may be published).
 # Test server only - the aim probe: mm_fltrace.AIM_PROBE 1, then "!aimprobe" in the chat: for AIM_SECONDS s his
 # soldier's child objects (camera, weapons, kit ...) and their rotations go into fltrace.log every 0.1 s - look slowly
 # up, down, left and right meanwhile. It shows whether the server's aim (the camera's pitch) can be read.
 # Settings (modmanager.con lines under the loadModule line, e.g.  mm_fltrace.BUDGET_MS 1.5): below.
 #
 # History
+# 0.2.1 (2026-12-20) The server's view around fights (M lines; AIM, AIM_KEEP). A "round" in which no frame ran and
+#                    that lasted under 5 s is not written: at the server's start the game goes Playing -> PreGame ->
+#                    Playing within a second, and 0.2.0 wrote a 13-line round and then the real one into the same
+#                    file. Two rounds in the same second get different file names (_2, _3 ...).
 # 0.2.0 (2026-12-19) shot / hit counters per weapon (B), CD-key hash (private), spotter (Y), BF2Hub's check (I), squads
 #                    (U, J), commander (O), vehicles destroyed (W), the aim probe (AIM_PROBE, test server).
 # 0.1.1 (2026-12-19) The event arguments as the game's code has them (OpenBF2): PlayerKilled's fifth argument is the
@@ -95,7 +114,7 @@
 #                    TKs are read every SCORE_EVERY s instead.
 # 0.1.0 (2026-12-19) first version - for the test server first.
 
-__version__ = 0.2
+__version__ = 0.21
 
 __required_modules__ = {
 	'modmanager': 1.0
@@ -110,14 +129,14 @@ __supported_games__ = {
 	'bfp4f': False
 }
 
-__description__ = 'FL Trace v0.2.0 (ModManager module)'
+__description__ = 'FL Trace v0.2.1 (ModManager module)'
 
 import bf2
 import host
 import sys
 import time
 
-VERSION = '0.2.0'
+VERSION = '0.2.1'
 
 # ------------------------------------------------------------------ settings
 OUT_DIR = 'fltrace'       # folder for the round files, in the server folder (made by hand); '' - the server folder
@@ -136,6 +155,8 @@ COUNT_EVERY = 1.0         # s: everybody's shot / hit counters read this often (
 COUNT_AT_HITS = 1         # 1: in a frame where somebody lost health, the other side's hit counters are read too
 KEYS = 1                  # 1: the CD-key hashes (admin.listPlayers) into PRIVATE_FILE
 KEY_DELAY = 10.0          # s after a connect: then the hash is asked for (the key check takes a moment)
+AIM = 1                   # 1: the server's view of each soldier on foot read every frame, written around fights (M)
+AIM_KEEP = 3.0            # s of it written before each hit and kill
 AIM_PROBE = 0             # 1 (TEST server only): "!aimprobe" in the chat logs his soldier's child objects' rotations
 AIM_SECONDS = 10.0        # s: how long the aim probe runs
 CHAT = 1                  # 1: the chat is recorded
@@ -166,6 +187,10 @@ S = {'on': 0,
      'resets': 0,            # counters found emptied (by another script) this round
      'key_due': 0.0,         # wall time to ask for the CD-key hashes (0: not now)
      'aim': None,            # the aim probe running
+     'aim_want': {},         # idx -> 1: his view to be written at the end of this frame
+     'areads': 0,            # view reads (getRotation) this round
+     'alines': 0,            # M lines this round
+     'used': {},             # round file names written (two rounds in the same second: _2 ...)
      'mm': None}
 
 # ------------------------------------------------------------------ log, time, text
@@ -348,9 +373,13 @@ def t_now():
 
 def put(code, fields):
     # one line into the round file (buffered)
+    put_at(now(), code, fields)
+
+def put_at(t, code, fields):
+    # ... with its own time (wall time t)
     if not S['round']:
         return
-    S['buf'].append('%.3f\t%s\t%s\n' % (t_now(), code, '\t'.join(fields)))
+    S['buf'].append('%.3f\t%s\t%s\n' % (t - S['t0'], code, '\t'.join(fields)))
     S['lines'] = S['lines'] + 1
 
 def flush():
@@ -382,6 +411,11 @@ def round_start(why):
     except:
         S['name'] = 'fltrace_%d.txt' % int(S['t0'])
         when = '?'
+    base = S['name'][:-4]
+    k = 2
+    while S['name'] in S['used']:
+        S['name'] = '%s_%d.txt' % (base, k)       # a round already written under this name (the same second)
+        k = k + 1
     if OUT_DIR:
         S['path'] = str(OUT_DIR).rstrip('/\\') + '/' + S['name']
     else:
@@ -400,8 +434,9 @@ def round_start(why):
     S['creads'] = 0
     S['resets'] = 0
     S['key_due'] = now() + 2.0
+    S['aim_want'] = {}
     for k in ('load_n', 'load_ms', 'load_max', 'load_reads', 'all_n', 'all_ms', 'all_max', 'all_reads', 'hits',
-              'lines', 'win_ms', 'win_n', 'cheap'):
+              'lines', 'win_ms', 'win_n', 'cheap', 'areads', 'alines'):
         S[k] = 0
     put('R', [when, map_name(), '%.3f' % S['t0'], why])
     # who is here already
@@ -414,11 +449,13 @@ def round_start(why):
         r['ping_t'] = -100.0
         r['cnt'] = {}
         squad_now(r)
+        aim_reset(r)
         if alive(p):
             s = soldier_of(p)
             r['sol'] = s
             r['live'] = s is not None
             r['hp'] = health(s)
+            r['veh'] = in_vehicle(p, s)
             put('S', [str(r['idx']), str(team_of(p)), tpl(s), xyz(pos(s)), f2(r['hp']), '-'])
         else:
             r['sol'] = None
@@ -428,16 +465,25 @@ def round_start(why):
 def round_end(why):
     if not S['round']:
         return
+    if S['all_n'] == 0 and now() - S['t0'] < 5.0:
+        # (0.2.1) at the server's start the game goes Playing -> PreGame -> Playing within a second: no frame ran in
+        # this "round" and nothing happened in it - no file for it (0.2.0 wrote 13 lines, then the real round into
+        # the same file). Nothing of it was written yet: lines go out from frames or at the end only
+        S['buf'] = []
+        S['round'] = 0
+        log('round dropped (%s): no frame ran in it - %s not written' % (why, S['path']))
+        return
     avg = 0.0
     if S['all_n']:
         avg = S['all_ms'] / S['all_n']
     put('Z', [why, 'frames %d' % S['all_n'], 'avg_ms %.3f' % avg, 'max_ms %.2f' % S['all_max'],
               'reads %d' % S['all_reads'], 'hits %d' % S['hits'], 'counter_reads %d' % S['creads'],
-              'counters_emptied %d' % S['resets']])
+              'counters_emptied %d' % S['resets'], 'aim_reads %d' % S['areads'], 'aim_lines %d' % S['alines']])
     flush()
+    S['used'][S['name']] = 1
     log('round ended (%s): %s - %d lines, %d health changes down, %d frames, %.3f ms a frame on average, %.2f ms '
-        'the longest, step %d%s' % (why, S['path'], S['lines'], S['hits'], S['all_n'], avg, S['all_max'], S['step'],
-        (S['lost'] and ', %d lines lost' % S['lost']) or ''))
+        'the longest, step %d, view: %d reads, %d M lines%s' % (why, S['path'], S['lines'], S['hits'], S['all_n'], avg,
+        S['all_max'], S['step'], S['areads'], S['alines'], (S['lost'] and ', %d lines lost' % S['lost']) or ''))
     S['round'] = 0
 
 # ------------------------------------------------------------------ players
@@ -450,7 +496,12 @@ def soldier_of(p):
 def rec_new(p):
     return {'p': p, 'idx': idx_of(p), 'name': name_of(p), 'pid': pid_of(p), 'ip': '', 'team': team_of(p),
             'bot': is_bot(p), 'sol': None, 'live': 0, 'hp': None, 'ping': None, 'ping_t': -100.0, 'score': None,
-            'cnt': {}, 'key': ''}
+            'cnt': {}, 'key': '',
+            'veh': 0,                 # in a vehicle (E / X, spawned into one): his view not read
+            'cam': None, 'cam_next': 0.0,      # his soldier's camera; when to look for it again
+            'aim': [],                # (wall time, yaw, pitch) of the last AIM_KEEP s
+            'aim_done': -1.0e9,       # wall time of his last M line
+            'aim_last': None}         # its (yaw, pitch) text
 
 def rec_of(p, make=0):
     # this player's record (a new one when make and he is not known; None for a bot with BOTS 0)
@@ -506,6 +557,104 @@ def receiver_text(o):
     t = tpl(top_of(o))
     return 'v:' + t
 
+# ------------------------------------------------------------------ the server's view (0.2.1)
+def in_vehicle(p, s):
+    # on foot the game's vehicle of him is his own soldier
+    try:
+        v = p.getVehicle()
+    except:
+        return 0
+    if v is None or s is None or v is s:
+        return 0
+    return tpl(v) != tpl(s)
+
+def aim_reset(r):
+    # a new life (or round): his camera looked for again, nothing kept from before
+    r['cam'] = None
+    r['cam_next'] = 0.0
+    r['aim'] = []
+
+def cam_of(r, t):
+    # his soldier's camera: a child object (SoldierCamera); looked for at most once a second
+    c = r['cam']
+    if c is not None:
+        return c
+    if t < r['cam_next']:
+        return None
+    r['cam_next'] = t + 1.0
+    for k in kids(r['sol']):
+        if tpl(k).lower().find('camera') >= 0:
+            r['cam'] = k
+            return k
+    return None
+
+def aim_read(r, t):
+    # his view now: the soldier's heading plus the camera's turn from it (the camera turns up to 40 deg before the
+    # body follows), and the camera's pitch with its sign turned (+ up, as the demo). The aim probe of 19.12 matched
+    # this to the demo: 0.09 deg / 0.03 deg apart when still (soldier alone 17 deg, camera alone 55 deg off)
+    c = cam_of(r, t)
+    if c is None:
+        return
+    try:
+        a = r['sol'].getRotation()
+        b = c.getRotation()
+        yaw = float(a[0]) + float(b[0])
+        pitch = -float(b[1])
+    except:
+        r['cam'] = None                   # gone (the object may have been deleted): looked for again in 1 s
+        r['cam_next'] = t + 1.0
+        return
+    S['areads'] = S['areads'] + 2
+    while yaw > 180.0:
+        yaw = yaw - 360.0
+    while yaw <= -180.0:
+        yaw = yaw + 360.0
+    buf = r['aim']
+    buf.append((t, yaw, pitch))
+    lim = t - float(AIM_KEEP) - 0.2
+    while buf and buf[0][0] < lim:
+        del buf[0]
+
+def aim_want(r):
+    # his view to be written at the end of this frame
+    if AIM and r is not None:
+        S['aim_want'][r['idx']] = 1
+
+def aim_dump(r, t):
+    # his view of the AIM_KEEP s before t that is not written yet: M lines
+    if not AIM or r is None or not S['round']:
+        return
+    lim = t - float(AIM_KEEP)
+    rows = []
+    for q in r['aim']:
+        if q[0] > r['aim_done'] and q[0] >= lim and q[0] <= t + 0.001:
+            rows.append(q)
+    if not rows:
+        return
+    last = None
+    if rows[0][0] - r['aim_done'] < 0.2:
+        last = r['aim_last']              # goes on from his block before
+    n = len(rows)
+    i = 0
+    while i < n:
+        q = rows[i]
+        v = (f2(q[1]), f2(q[2]))
+        if v != last or i == n - 1:
+            put_at(q[0], 'M', [str(r['idx']), v[0], v[1]])
+            S['alines'] = S['alines'] + 1
+            last = v
+        i = i + 1
+    r['aim_done'] = rows[-1][0]
+    r['aim_last'] = last
+
+def aim_wanted(t):
+    w = S['aim_want']
+    if not w:
+        return
+    S['aim_want'] = {}
+    for i in w.keys():
+        aim_dump(S['pl'].get(i), t)
+
 # ------------------------------------------------------------------ every frame
 def frame():
     c0 = clock()
@@ -513,6 +662,7 @@ def frame():
     k = S['step']
     reads = 0
     hit_teams = {}
+    t = now()
     for r in S['pl'].values():
         if not r['live']:
             continue
@@ -524,6 +674,8 @@ def frame():
             continue
         h = health(r['sol'])
         reads = reads + 1
+        if AIM and not r['veh']:
+            aim_read(r, t)
         if h is None:
             continue
         old = r['hp']
@@ -534,9 +686,9 @@ def frame():
             S['hits'] = S['hits'] + 1
             hit_teams[r['team']] = 1
             put('H', [str(r['idx']), f2(h), xyz(pos(r['sol']))])
+            aim_want(r)                   # hit: his view before it
         else:
             put('H', [str(r['idx']), f2(h)])
-    t = now()
     if hit_teams and COUNT_AT_HITS and float(COUNT_EVERY) > 0 and not S['count_bad']:
         # who hit them: the hit counters of the other side, read in the same frame
         for r in S['pl'].values():
@@ -547,6 +699,8 @@ def frame():
         S['count_t'] = t
         for r in S['pl'].values():
             counters(r, 1)
+    if S['aim_want']:
+        aim_wanted(t)
     if S['key_due'] and t >= S['key_due']:
         S['key_due'] = 0.0
         keys_ask()
@@ -678,6 +832,8 @@ def counters(r, shots_too):
     for w, u in ups.items():
         e = c[w]
         put('B', [str(r['idx']), w, str(u[0]), str(u[1]), str(e[0]), str(e[1])])
+        if u[1] > 0:
+            aim_want(r)                   # he hit an enemy: his view before it
 
 def counters_of(p):
     r = rec_of(p)
@@ -855,6 +1011,8 @@ def do_spawn(player, vehicle):
     inside = '-'
     if vehicle is not None and soldier is not None and vehicle is not soldier and tpl(vehicle) != tpl(soldier):
         inside = tpl(top_of(vehicle))
+    aim_reset(r)
+    r['veh'] = inside != '-'
     put('S', [str(r['idx']), str(r['team']), tpl(soldier), xyz(pos(soldier)), f2(r['hp']), inside])
 
 def ev_killed(victim, attacker=None, weapon=None, assists=None, vehicle=None, *rest):
@@ -902,6 +1060,11 @@ def do_killed(victim, attacker, weapon, assists, vehicle):
     put('K', [idx_text(victim), idx_text(attacker), wt, vt, xyz(vq), xyz(kq), ','.join(alist) or '-'])
     if attacker is not None and attacker is not victim and float(COUNT_EVERY) > 0:
         counters_of(attacker)           # before anything may empty them
+    if AIM:
+        t = now()
+        aim_dump(r, t)                  # the victim's view, and the killer's, before the kill
+        if attacker is not None and attacker is not victim:
+            aim_dump(rec_of(attacker), t)
     if r is not None and not alive(victim):
         r['live'] = 0
 
@@ -917,6 +1080,7 @@ def do_death(player):
     r['live'] = 0
     r['sol'] = None
     r['hp'] = None
+    r['cam'] = None
     put('D', [str(r['idx'])])
 
 def ev_revived(revivee, medic=None, *rest):
@@ -927,6 +1091,8 @@ def do_revived(revivee, medic):
     if r is None:
         return
     put('V', [str(r['idx']), idx_text(medic)])
+    aim_reset(r)
+    r['veh'] = 0
     if alive(revivee):
         s = soldier_of(revivee)
         r['sol'] = s
@@ -947,6 +1113,8 @@ def do_vehicle(code, player, vehicle):
     if r is None:
         return
     put(code, [str(r['idx']), tpl(top_of(vehicle))])
+    r['veh'] = code == 'E'               # his view is read on foot only
+    r['cam'] = None
 
 def ev_teams(player, *rest):
     guard('PlayerChangeTeams', do_teams, (player,))
@@ -1114,9 +1282,10 @@ def fltrace_init(mm):
     S['on'] = 1
     S['mm'] = mm
     log('fltrace %s loaded: round files in %s, private file %s (IP %d, CD-key hashes %d), chat %d, bots %d, budget '
-        '%.2f ms a frame, shot / hit counters every %.1f s (at hits %d)%s' % (VERSION, OUT_DIR or 'the server folder',
-        PRIVATE_FILE or '(none)', int(IP), int(KEYS), int(CHAT), int(BOTS), float(BUDGET_MS), float(COUNT_EVERY),
-        int(COUNT_AT_HITS), (AIM_PROBE and ', AIM PROBE ON (!aimprobe - test server only)') or ''))
+        '%.2f ms a frame, shot / hit counters every %.1f s (at hits %d), server view %d (%.1f s before hits and kills)%s'
+        % (VERSION, OUT_DIR or 'the server folder', PRIVATE_FILE or '(none)', int(IP), int(KEYS), int(CHAT), int(BOTS),
+        float(BUDGET_MS), float(COUNT_EVERY), int(COUNT_AT_HITS), int(AIM), float(AIM_KEEP),
+        (AIM_PROBE and ', AIM PROBE ON (!aimprobe - test server only)') or ''))
     for ev, fn in HANDLERS:
         try:
             host.registerHandler(ev, fn, 1)
@@ -1136,7 +1305,7 @@ def fltrace_init(mm):
 configDefaults = {}
 for _k in ['OUT_DIR', 'PRIVATE_FILE', 'LOG_FILE', 'HP_STEP', 'BUDGET_MS', 'STEP_MAX', 'LOAD_EVERY', 'PING_EVERY',
            'PING_STEP', 'PING_KEEP', 'FLUSH_EVERY', 'SCORE_EVERY', 'COUNT_EVERY', 'COUNT_AT_HITS', 'KEYS', 'KEY_DELAY',
-           'AIM_PROBE', 'AIM_SECONDS', 'CHAT', 'IP', 'BOTS']:
+           'AIM', 'AIM_KEEP', 'AIM_PROBE', 'AIM_SECONDS', 'CHAT', 'IP', 'BOTS']:
     configDefaults[_k] = globals()[_k]
 
 class FLTrace( object ):
@@ -1156,18 +1325,20 @@ class FLTrace( object ):
             except:
                 pass
         for k in ('HP_STEP', 'BUDGET_MS', 'LOAD_EVERY', 'PING_EVERY', 'PING_KEEP', 'FLUSH_EVERY', 'SCORE_EVERY',
-                  'COUNT_EVERY', 'KEY_DELAY', 'AIM_SECONDS'):
+                  'COUNT_EVERY', 'KEY_DELAY', 'AIM_SECONDS', 'AIM_KEEP'):
             try:
                 g[k] = float(g[k])
             except:
                 g[k] = configDefaults[k]
-        for k in ('STEP_MAX', 'PING_STEP', 'CHAT', 'IP', 'BOTS', 'COUNT_AT_HITS', 'KEYS', 'AIM_PROBE'):
+        for k in ('STEP_MAX', 'PING_STEP', 'CHAT', 'IP', 'BOTS', 'COUNT_AT_HITS', 'KEYS', 'AIM', 'AIM_PROBE'):
             try:
                 g[k] = int(g[k])
             except:
                 g[k] = configDefaults[k]
         if STEP_MAX < 1:
             g['STEP_MAX'] = 1
+        if AIM_KEEP <= 0:
+            g['AIM'] = 0
         fltrace_init(self.mm)
         try:
             self.mm.registerUpdates(self.update)
